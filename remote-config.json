@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "backend": {
-    "baseUrl": "https://wl.artloop.ru",
+    "baseUrl": "https://wl.moex-helper.ru",
     "sessionPath": "/session",
     "channelPath": "/channel",
     "pulsePath": "/pulse",
