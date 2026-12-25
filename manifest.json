@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "WL Position Checker",
-  "version": "1.5.2",
-  "description": "Следит за позициями кабинета Whitelist, роботами AniScan и переносит оповещения в Telegram.",
+  "version": "2.0.0",
+  "description": "Следит за позициями кабинета Scalpee, роботами AniScan и переносит оповещения в Telegram.",
   "permissions": ["cookies", "notifications", "alarms", "storage", "declarativeNetRequestWithHostAccess", "sidePanel"],
   "host_permissions": ["https://raw.githubusercontent.com/*"],
-  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "optional_host_permissions": ["https://*/*", "http://*/*", "wss://*/*", "ws://*/*"],
   "background": {
     "service_worker": "src/background.js",
     "type": "module"

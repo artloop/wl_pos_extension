@@ -9,7 +9,9 @@ export function readSub(jwt) {
   try {
     const padded = part.replace(/-/g, "+").replace(/_/g, "/");
     const payload = JSON.parse(new TextDecoder().decode(bytesFromBase64(padded)));
-    return typeof payload.sub === "string" && payload.sub ? payload.sub : null;
+    if (typeof payload.sub === "string" && payload.sub) return payload.sub;
+    if (typeof payload.sub === "number" && Number.isFinite(payload.sub)) return String(payload.sub);
+    return null;
   } catch {
     return null;
   }
@@ -20,8 +22,10 @@ export async function sealToServer(publicKeyB64, payload) {
   return { ephPublic: sealed.ephPublic, n: sealed.n, c: sealed.c };
 }
 
-export async function sealSessionRequest(publicKeyB64, jwt) {
-  return sealForServer(publicKeyB64, { jwt });
+export async function sealSessionRequest(publicKeyB64, session) {
+  const jwt = typeof session === "string" ? session : session?.jwt;
+  const jwtr = typeof session === "string" ? "" : session?.jwtr || "";
+  return sealForServer(publicKeyB64, { jwt, jwtr });
 }
 
 async function sealForServer(publicKeyB64, payload) {

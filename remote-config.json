@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "backend": {
     "baseUrl": "https://wl.moex-helper.ru",
     "sessionPath": "/session",
@@ -8,11 +8,14 @@
     "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEDJ7MF1WmtsR0OdHtYHfeR6dMgl0vBHL+o9lDUzcEzuaP67dX4B2+raHs2BAWR1opq7DDZ18P5nqcpu1MzULY2g=="
   },
   "whitelist": {
-    "positionUrl": "https://api.moex.whitelist.capital/api/v1/user/position"
+    "cabinetUrl": "https://prop.scalpee.ru/",
+    "sutUrl": "https://sut.scalpee.ru",
+    "gosutUrl": "wss://gosut.scalpee.ru/ws",
+    "positionUrl": "https://sut.scalpee.ru/api/v1/trader/positions/"
   },
   "update": {
-    "latestVersion": "1.5.2",
-    "notes": "Подключён AniScan: роботы выбранных тикеров стоят рядом с позициями. Списки открываются боковой панелью и остаются при смене вкладок.",
+    "latestVersion": "2.0.0",
+    "notes": "Кабинет переехал на prop.scalpee.ru. Расширение читает позиции и заявки нового API и открывает вход на новый сайт.",
     "downloadUrl": "https://github.com/artloop/wl_pos_extension/releases/latest"
   }
 }

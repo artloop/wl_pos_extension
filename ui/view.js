@@ -907,17 +907,14 @@ async function render() {
   await send({ type: "seen" });
 }
 
-async function readJwt(positionUrl) {
-  const urls = [positionUrl];
-  const host = new URL(positionUrl).hostname.split(".");
-  if (host.length > 2) {
-    urls.push(`https://${host.slice(1).join(".")}/`);
-  }
-  for (const url of urls) {
-    const cookie = await chrome.cookies.get({ url, name: "jwt" });
-    if (cookie?.value) return cookie.value;
-  }
-  return null;
+async function readCabinetOpen(config) {
+  const jwt = await chrome.cookies.get({ url: `${config.whitelist.sutUrl.replace(/\/$/, "")}/`, name: "jwt" });
+  if (jwt?.value) return true;
+  const refresh = await chrome.cookies.get({
+    url: `${config.whitelist.sutUrl.replace(/\/$/, "")}/api/v1/auth`,
+    name: "jwtr",
+  });
+  return Boolean(refresh?.value);
 }
 
 async function resolveConflict(choice) {
@@ -971,15 +968,14 @@ export async function bindPage() {
     setTip(linkButton, linkTip, "Открываю Telegram…");
     try {
       const config = await loadRemoteConfig();
-      const jwt = await readJwt(config.whitelist.positionUrl);
-      if (!jwt) {
+      if (!(await readCabinetOpen(config))) {
         linkButton.classList.remove("busy");
         setTip(linkButton, linkTip, linkTipText(viewState));
         setAlert("Cookie jwt не найдена. Войдите на сайт.");
         linkButton.disabled = false;
         return;
       }
-      const result = await send({ type: "link", jwt });
+      const result = await send({ type: "link" });
       if (result?.error) {
         linkButton.classList.remove("busy");
         setTip(linkButton, linkTip, linkTipText(viewState));

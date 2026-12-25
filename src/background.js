@@ -1,4 +1,5 @@
 import { ANISCAN } from "./aniscan.js";
+import { fetchCabinetSnapshot, issueListenKey, readCabinetSession } from "./cabinet.js";
 import {
   accessDeniedMessage,
   accessOrigins,
@@ -11,6 +12,7 @@ import {
 } from "./config.js";
 import { openChannel, openSessionResponse, readSub, sealChannel, sealSessionRequest, sealToServer } from "./channel.js";
 import { diffPositions, renderMessages } from "./diff.js";
+import { connectGosut } from "./gosut.js";
 import { marketClosed } from "./hours.js";
 import { rememberHistory, restoreHistory } from "./history.js";
 import { NOTIFY_OPTIONS, filterEvents } from "./notify-prefs.js";
@@ -80,7 +82,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "link") {
-    linkTelegram(message.jwt)
+    linkTelegram()
       .then(sendResponse)
       .catch((error) => sendResponse({ error: error instanceof Error ? error.message : "Не удалось открыть Telegram" }));
     return true;
@@ -231,9 +233,9 @@ async function setShare(enabled) {
     if (!granted) {
       return { ok: false, shareWithServer: true, error: accessDeniedMessage({ cabinet: true }) };
     }
-    const jwt = await readJwt(config.whitelist.positionUrl);
-    if (!jwt) return { ok: false, shareWithServer: true, error: "Cookie jwt не найдена. Войдите на сайт." };
-    await syncBackend(config, jwt);
+    const session = await readCabinetSession(config);
+    if (!session) return { ok: false, shareWithServer: true, error: "Cookie jwt не найдена. Войдите на сайт." };
+    await syncBackend(config, session);
     return { ok: true, shareWithServer: true };
   }
   const forgotten = await forgetServer();
@@ -249,10 +251,10 @@ async function forgetServer() {
   }
   const config = await loadRemoteConfig();
   const granted = await chrome.permissions.contains({ origins: accessOrigins(config) });
-  const jwt = granted ? await readJwt(config.whitelist.positionUrl) : null;
+  const session = granted ? await readCabinetSession(config) : null;
   let toldServer = false;
-  if (jwt) {
-    const payload = await syncBackend(config, jwt, { consent: false });
+  if (session) {
+    const payload = await syncBackend(config, session, { consent: false });
     if (payload?.linked) {
       await chrome.storage.local.set({ shareWithServer: true });
       return false;
@@ -311,7 +313,7 @@ async function collectStatus() {
     aniscanPermission = gaps.aniscanGranted;
     robotsEnabled = gaps.robotsEnabled;
     accessError = accessDeniedMessage(gaps);
-    if (permissionGranted) cabinetOpen = Boolean(await readJwt(config.whitelist.positionUrl));
+    if (permissionGranted) cabinetOpen = Boolean(await readCabinetSession(config));
     if (robotsEnabled && aniscanPermission) aniscanOpen = await aniscanSignedIn(ANISCAN.accountUrl);
   }
   return {
@@ -327,7 +329,7 @@ async function collectStatus() {
     aniscanPermission,
     robotsEnabled,
     accessError,
-    cabinetUrl: config ? cabinetUrl(config.whitelist.positionUrl) : "",
+    cabinetUrl: config ? cabinetUrl(config) : "",
     aniscanUrl: ANISCAN.siteUrl,
     lastSnapshot: state.lastSnapshot,
     snapshotAt: state.snapshotAt,
@@ -361,16 +363,17 @@ async function pollOnce() {
     if (typeof prior.lastError === "string" && prior.lastError.startsWith("Нужен доступ к ")) {
       await chrome.storage.local.set({ lastError: null });
     }
-    const jwt = await readJwt(config.whitelist.positionUrl);
-    await chrome.storage.local.set({ cabinetOpen: Boolean(jwt) });
-    if (jwt && share) {
+    const session = await readCabinetSession(config);
+    await chrome.storage.local.set({ cabinetOpen: Boolean(session) });
+    if (session && share) {
       try {
-        await syncBackend(config, jwt);
+        await syncBackend(config, session);
       } catch (error) {
         syncError = error instanceof Error ? error.message : "Ошибка связи со стендом";
       }
     }
-    if (!jwt) {
+    if (!session) {
+      stopGosut();
       history = [];
       await chrome.storage.local.set({
         lastSnapshot: null,
@@ -379,36 +382,14 @@ async function pollOnce() {
         lastError: syncError || null,
       });
     } else if (marketClosed()) {
+      stopGosut();
       console.info("До 06:00 МСК позиции не запрашиваю: биржа закрыта");
       if (syncError) await chrome.storage.local.set({ lastError: syncError });
       else if (!share) await chrome.storage.local.set({ lastError: null });
     } else {
-      const state = await getState();
-      const positions = await fetchPositions(config.whitelist.positionUrl, jwt);
-      const events = state.lastSnapshot ? diffPositions(state.lastSnapshot, positions) : [];
-      if (state.lastSnapshot && events.length) await appendHistory(events, Date.now());
-      const fresh = await getState();
-      if (!state.lastSnapshot) {
-        console.info("Позиции: первая загрузка, уведомление не отправляю");
-      } else if (!events.length) {
-        console.info("Позиции без изменений");
-      } else {
-        const visible = filterEvents(events, await readNotifyPrefs());
-        const text = renderMessages(visible).join("\n\n");
-        console.info(`Позиции изменились\n${renderMessages(events).join("\n\n")}`);
-        if (!visible.length) console.info("Оповещение скрыто настройками");
-        else {
-          await presentEvents([{ title: "Позиции Whitelist", message: text }], {
-            linked: Boolean(fresh.linked),
-            count: visible.length,
-          });
-        }
-      }
-      await chrome.storage.local.set({
-        lastSnapshot: positions,
-        snapshotAt: Date.now(),
-        ...(syncError ? { lastError: syncError } : share ? {} : { lastError: null }),
-      });
+      const live = await fetchCabinetSnapshot(config, session);
+      await applySnapshot(live.snapshot, share, syncError);
+      await ensureGosut(config, live.tokens);
     }
     return { ok: !syncError, error: syncError };
   } catch (error) {
@@ -440,10 +421,12 @@ async function maybeNotifyUpdate(config) {
   await chrome.storage.local.set({ notifiedVersion: config.update.latestVersion });
 }
 
-async function linkTelegram(jwt) {
+async function linkTelegram() {
   await chrome.storage.local.set({ shareWithServer: true });
   const config = await loadRemoteConfig();
-  const payload = await syncBackend(config, jwt, { pair: { relink: true } });
+  const session = await readCabinetSession(config);
+  if (!session) throw new Error("Cookie jwt не найдена. Войдите на сайт.");
+  const payload = await syncBackend(config, session, { pair: { relink: true } });
   if (payload?.pair?.deepLink) {
     await chrome.tabs.create({ url: payload.pair.deepLink });
     return { pending: true, siteUserId: payload.siteUserId };
@@ -458,30 +441,30 @@ async function pushPrefs() {
   const config = await loadRemoteConfig();
   const granted = await chrome.permissions.contains({ origins: accessOrigins(config) });
   if (!granted) return { ok: false };
-  const jwt = await readJwt(config.whitelist.positionUrl);
-  if (!jwt) return { ok: false };
-  await syncBackend(config, jwt);
+  const session = await readCabinetSession(config);
+  if (!session) return { ok: false };
+  await syncBackend(config, session);
   return { ok: true };
 }
 
 async function resolvePrefs(choice) {
   if (!(await ensureShare())) throw new Error("Сохранение на сервере выключено");
   const config = await loadRemoteConfig();
-  const jwt = await readJwt(config.whitelist.positionUrl);
-  if (!jwt) throw new Error("Cookie jwt не найдена. Войдите на сайт.");
-  await syncBackend(config, jwt, { intent: choice === "push" ? "resolve-push" : "resolve-pull" });
+  const session = await readCabinetSession(config);
+  if (!session) throw new Error("Cookie jwt не найдена. Войдите на сайт.");
+  await syncBackend(config, session, { intent: choice === "push" ? "resolve-push" : "resolve-pull" });
   return { ok: true };
 }
 
-async function syncBackend(config, jwt, extra = {}) {
-  return withChannel(() => syncLocked(config, jwt, extra));
+async function syncBackend(config, tokens, extra = {}) {
+  return withChannel(() => syncLocked(config, tokens, extra));
 }
 
-async function syncLocked(config, jwt, extra) {
+async function syncLocked(config, tokens, extra) {
   const explicit = extra.consent === false || extra.pair || extra.intent;
   if (!explicit && !(await currentShare())) return { skipped: true };
   const before = await getState();
-  let session = await ensureSession(config, jwt);
+  let session = await ensureSession(config, tokens);
   if (session.lostLink) {
     await releaseUnlinked(config, session);
     return { linked: false, siteUserId: session.sessionSiteUserId || null };
@@ -490,7 +473,7 @@ async function syncLocked(config, jwt, extra) {
   const resolving = extra.intent === "resolve-push" || extra.intent === "resolve-pull";
   let payload;
   try {
-    payload = await exchange(config, session, jwt, extra);
+    payload = await exchange(config, session, tokens, extra);
   } catch (error) {
     if (!error.lostLink) throw error;
     await releaseUnlinked(config, session);
@@ -498,14 +481,14 @@ async function syncLocked(config, jwt, extra) {
   }
   if (payload.relogin) {
     await clearSession();
-    session = await login(config, jwt, await ensureDeviceId());
+    session = await login(config, tokens, await ensureDeviceId());
     if (session.lostLink) {
       await releaseUnlinked(config, session);
       return { linked: false, siteUserId: session.sessionSiteUserId || null };
     }
-    payload = await exchange(config, session, jwt, extra);
+    payload = await exchange(config, session, tokens, extra);
   }
-  await applyChannel(payload, jwt, resolving);
+  await applyChannel(payload, tokens, resolving);
   if (telegramLeft(before, payload)) await releaseUnlinked(config, session);
   return payload;
 }
@@ -534,15 +517,15 @@ async function releaseUnlinked(config, session) {
   });
 }
 
-async function exchange(config, session, jwt, extra) {
-  const message = await buildMessage(jwt, extra);
+async function exchange(config, session, tokens, extra) {
+  const message = await buildMessage(tokens, extra);
   try {
     const payload = await postChannel(config, session, message);
     payload.sentPrefs = message.prefs;
     return payload;
   } catch (error) {
     if (!error.relogin) throw error;
-    const next = await login(config, jwt, await ensureDeviceId());
+    const next = await login(config, tokens, await ensureDeviceId());
     session.sessionId = next.sessionId;
     session.sessionKey = next.sessionKey;
     session.sessionExpires = next.sessionExpires;
@@ -554,14 +537,14 @@ async function exchange(config, session, jwt, extra) {
       stop.lostLink = true;
       throw stop;
     }
-    const retry = await buildMessage(jwt, extra);
+    const retry = await buildMessage(tokens, extra);
     const payload = await postChannel(config, session, retry);
     payload.sentPrefs = retry.prefs;
     return payload;
   }
 }
 
-async function buildMessage(jwt, extra) {
+async function buildMessage(tokens, extra) {
   if (extra.consent === false) return { consent: false };
   const state = await getState();
   const message = {};
@@ -575,20 +558,23 @@ async function buildMessage(jwt, extra) {
   } else if (state.prefsRevision != null) {
     message.baseRevision = state.prefsRevision;
   }
-  const hash = await digest(jwt);
-  if (state.jwtHash && state.jwtHash !== hash) message.jwt = jwt;
+  const hash = await digest(sessionFingerprint(tokens));
+  if (state.jwtHash && state.jwtHash !== hash) {
+    message.jwt = tokens.jwt;
+    message.jwtr = tokens.jwtr || "";
+  }
   if (extra.pair) message.pair = extra.pair;
   else if (state.pendingCode) message.pairCode = state.pendingCode;
   return message;
 }
 
-async function ensureSession(config, jwt) {
+async function ensureSession(config, tokens) {
   const deviceId = await ensureDeviceId();
-  const sub = readSub(jwt);
+  const sub = readSub(tokens.jwt);
   const stored = await chrome.storage.session.get(SESSION_KEYS);
   const alive = stored.sessionId && stored.sessionKey && Number(stored.sessionExpires) > Date.now() + 5000;
   if (alive && (!sub || stored.sessionSiteUserId === sub)) return stored;
-  return login(config, jwt, deviceId);
+  return login(config, tokens, deviceId);
 }
 
 async function fetchStand(url, options) {
@@ -600,8 +586,8 @@ async function fetchStand(url, options) {
   }
 }
 
-async function login(config, jwt, deviceId) {
-  const sealed = await sealSessionRequest(config.backend.publicKey, jwt);
+async function login(config, tokens, deviceId) {
+  const sealed = await sealSessionRequest(config.backend.publicKey, tokens);
   const response = await fetchStand(joinUrl(config.backend.baseUrl, config.backend.sessionPath), {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -636,7 +622,7 @@ async function login(config, jwt, deviceId) {
   await chrome.storage.local.set({
     siteUserId,
     linked: Boolean(payload.linked),
-    jwtHash: await digest(jwt),
+    jwtHash: await digest(sessionFingerprint(tokens)),
   });
   await adoptIdentity(session.sessionSiteUserId);
   return session;
@@ -743,7 +729,7 @@ async function adoptIdentity(siteUserId) {
   });
 }
 
-async function applyChannel(payload, jwt, resolving) {
+async function applyChannel(payload, tokens, resolving) {
   const state = await getState();
   const storedUsers = await chrome.storage.local.get("prefsByUser");
   const prefsByUser = storedUsers.prefsByUser && typeof storedUsers.prefsByUser === "object" ? { ...storedUsers.prefsByUser } : {};
@@ -770,7 +756,7 @@ async function applyChannel(payload, jwt, resolving) {
       patch.prefsByUser = prefsByUser;
     }
   }
-  const hash = await digest(jwt);
+  const hash = await digest(sessionFingerprint(tokens));
   const sentJwt = Boolean(state.jwtHash && state.jwtHash !== hash);
   if (payload.tokenAccepted === false) {
     patch.lastError = "Кабинет не принял новый токен.";
@@ -801,58 +787,93 @@ async function applyChannel(payload, jwt, resolving) {
   await chrome.storage.local.set(patch);
 }
 
-async function fetchPositions(positionUrl, jwt) {
-  const host = new URL(positionUrl).hostname;
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [1],
-    addRules: [
-      {
-        id: 1,
-        priority: 1,
-        action: {
-          type: "modifyHeaders",
-          requestHeaders: [{ header: "cookie", operation: "append", value: `jwt=${jwt}` }],
-        },
-        condition: {
-          urlFilter: `||${host}/`,
-          resourceTypes: ["xmlhttprequest", "other"],
-        },
-      },
-    ],
-  });
-  let response;
-  try {
-    response = await fetch(positionUrl, {
-      credentials: "omit",
-      headers: { Accept: "application/json" },
-    });
-  } finally {
-    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [1] });
+async function applySnapshot(positions, share, syncError) {
+  const state = await getState();
+  const events = state.lastSnapshot ? diffPositions(state.lastSnapshot, positions) : [];
+  if (state.lastSnapshot && events.length) await appendHistory(events, Date.now());
+  const fresh = await getState();
+  if (!state.lastSnapshot) {
+    console.info("Позиции: первая загрузка, уведомление не отправляю");
+  } else if (!events.length) {
+    console.info("Позиции без изменений");
+  } else {
+    const visible = filterEvents(events, await readNotifyPrefs());
+    const text = renderMessages(visible).join("\n\n");
+    console.info(`Позиции изменились\n${renderMessages(events).join("\n\n")}`);
+    if (!visible.length) console.info("Оповещение скрыто настройками");
+    else {
+      await presentEvents([{ title: "Позиции кабинета", message: text }], {
+        linked: Boolean(fresh.linked),
+        count: visible.length,
+      });
+    }
   }
-  if (response.status === 401) {
-    throw new Error("Токен кабинета не принят");
+  const patch = {
+    lastSnapshot: positions,
+    snapshotAt: Date.now(),
+  };
+  if (syncError !== undefined) {
+    if (syncError) patch.lastError = syncError;
+    else if (!share) patch.lastError = null;
   }
-  if (!response.ok) {
-    throw new Error(`Кабинет ответил ${response.status}`);
-  }
-  const payload = await response.json();
-  if (!payload || typeof payload !== "object") {
-    throw new Error("Неожиданный ответ кабинета");
-  }
-  return payload;
+  await chrome.storage.local.set(patch);
 }
 
-async function readJwt(positionUrl) {
-  const urls = [positionUrl];
-  const host = new URL(positionUrl).hostname.split(".");
-  if (host.length > 2) {
-    urls.push(`https://${host.slice(1).join(".")}/`);
+let gosutConn = null;
+let gosutWanted = "";
+let gosutTimer = null;
+
+function stopGosut() {
+  gosutWanted = "";
+  if (gosutTimer != null) {
+    clearTimeout(gosutTimer);
+    gosutTimer = null;
   }
-  for (const url of urls) {
-    const cookie = await chrome.cookies.get({ url, name: "jwt" });
-    if (cookie?.value) return cookie.value;
+  const current = gosutConn;
+  gosutConn = null;
+  current?.close();
+}
+
+async function ensureGosut(config, tokens) {
+  if (marketClosed() || !tokens?.jwt) {
+    stopGosut();
+    return;
   }
-  return null;
+  const key = `${config.whitelist.gosutUrl} ${tokens.jwt.slice(0, 12)}`;
+  if (gosutWanted === key && gosutConn) return;
+  stopGosut();
+  gosutWanted = key;
+  try {
+    const issued = await issueListenKey(config, tokens);
+    if (gosutWanted !== key) return;
+    const state = await getState();
+    gosutConn = connectGosut({
+      url: config.whitelist.gosutUrl,
+      listenKey: issued.listenKey,
+      subaccountId: issued.subaccountId,
+      seed: state.lastSnapshot,
+      onChange: (snapshot) => {
+        applySnapshot(snapshot).catch((error) => {
+          console.error("Позиции:", error instanceof Error ? error.message : "Ошибка снимка");
+        });
+      },
+      onClose: () => {
+        if (gosutWanted !== key) return;
+        gosutConn = null;
+        gosutTimer = setTimeout(() => {
+          gosutTimer = null;
+          if (gosutWanted === key) ensureGosut(config, tokens).catch(() => {});
+        }, 5000);
+      },
+    });
+  } catch (error) {
+    console.info("Живые позиции:", error instanceof Error ? error.message : "сокет недоступен");
+    gosutWanted = "";
+  }
+}
+
+function sessionFingerprint(tokens) {
+  return `${tokens?.jwt || ""}\n${tokens?.jwtr || ""}`;
 }
 
 async function readNotifyPrefs() {

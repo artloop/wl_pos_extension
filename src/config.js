@@ -4,7 +4,7 @@ export const CONFIG_URL =
   "https://raw.githubusercontent.com/artloop/wl_pos_extension/main/remote-config.json";
 
 export function parseConfig(data) {
-  if (!data || data.schemaVersion !== 2) {
+  if (!data || data.schemaVersion !== 3) {
     throw new Error("Неизвестная схема конфигурации");
   }
   const baseUrl = data.backend?.baseUrl;
@@ -12,15 +12,18 @@ export function parseConfig(data) {
   const channelPath = data.backend?.channelPath;
   const pulsePath = data.backend?.pulsePath || "";
   const publicKey = data.backend?.publicKey;
+  const cabinetUrl = data.whitelist?.cabinetUrl;
+  const sutUrl = data.whitelist?.sutUrl;
+  const gosutUrl = data.whitelist?.gosutUrl;
   const positionUrl = data.whitelist?.positionUrl;
   const latestVersion = data.update?.latestVersion;
-  if (!baseUrl || !sessionPath || !channelPath || !publicKey || !positionUrl || !latestVersion) {
+  if (!baseUrl || !sessionPath || !channelPath || !publicKey || !cabinetUrl || !sutUrl || !gosutUrl || !positionUrl || !latestVersion) {
     throw new Error("В конфигурации нет адресов");
   }
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     backend: { baseUrl, sessionPath, channelPath, pulsePath, publicKey },
-    whitelist: { positionUrl },
+    whitelist: { cabinetUrl, sutUrl, gosutUrl, positionUrl },
     update: {
       latestVersion,
       notes: data.update?.notes || "",
@@ -45,14 +48,14 @@ export function joinUrl(base, path) {
 
 export function originPattern(url) {
   const parsed = new URL(url);
-  return `${parsed.protocol}//${parsed.host}/*`;
+  const protocol = parsed.protocol === "wss:" ? "https:" : parsed.protocol === "ws:" ? "http:" : parsed.protocol;
+  return `${protocol}//${parsed.host}/*`;
 }
 
-export function cabinetUrl(positionUrl) {
-  const parsed = new URL(positionUrl);
-  const labels = parsed.hostname.split(".");
-  const host = labels.length > 2 ? labels.slice(1).join(".") : parsed.hostname;
-  return `${parsed.protocol}//${host}/`;
+export function cabinetUrl(config) {
+  const value = typeof config === "string" ? config : config?.whitelist?.cabinetUrl;
+  if (!value) return "";
+  return value.endsWith("/") ? value : `${value}/`;
 }
 
 export function aniscanOrigins() {
@@ -60,15 +63,15 @@ export function aniscanOrigins() {
 }
 
 export function accessOrigins(config) {
-  const origins = new Set([
-    originPattern(config.backend.baseUrl),
-    originPattern(config.whitelist.positionUrl),
-  ]);
-  const host = new URL(config.whitelist.positionUrl).hostname.split(".");
-  if (host.length > 2) {
-    origins.add(`https://${host.slice(1).join(".")}/*`);
-  }
-  return [...origins];
+  return [
+    ...new Set([
+      originPattern(config.backend.baseUrl),
+      originPattern(config.whitelist.sutUrl),
+      originPattern(config.whitelist.cabinetUrl),
+      originPattern(config.whitelist.gosutUrl),
+      originPattern(config.whitelist.positionUrl),
+    ]),
+  ];
 }
 
 export function accessDeniedMessage({ cabinet = false, aniscan = false } = {}) {
